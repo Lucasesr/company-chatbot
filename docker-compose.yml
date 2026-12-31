@@ -1,0 +1,63 @@
+# Chatbot com dados da empresa. Portas só em 127.0.0.1.
+name: portfolio-chatbot
+
+x-app: &app
+  build: .
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  environment: &env
+    OLLAMA_URL: http://ollama:11434
+    # ollama (local) ou api. Com api, informe AI_API_URL, AI_API_KEY e AI_MODEL; a vetorização continua local.
+    AI_PROVIDER: ${AI_PROVIDER:-ollama}
+    AI_MODEL: ${AI_MODEL:-qwen3:4b}
+    AI_API_URL: ${AI_API_URL:-}
+    AI_API_KEY: ${AI_API_KEY:-}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment: { POSTGRES_USER: owner, POSTGRES_PASSWORD: owner-demo-only, POSTGRES_DB: chatbot }
+    ports: ["127.0.0.1:4752:5432"]
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "owner", "-d", "chatbot"], interval: 3s, retries: 30 }
+
+  ollama:
+    image: ollama/ollama:${OLLAMA_VERSION:-latest}
+    ports: ["127.0.0.1:4753:11434"]
+    volumes: ["models:/root/.ollama"]
+    healthcheck: { test: ["CMD", "ollama", "list"], interval: 5s, retries: 30 }
+
+  # Baixa os modelos uma vez (cerca de 3,7 GB) e guarda no volume.
+  models:
+    image: ollama/ollama:${OLLAMA_VERSION:-latest}
+    environment: { OLLAMA_HOST: "http://ollama:11434" }
+    entrypoint: ["sh", "-c"]
+    command: ["ollama pull bge-m3 && if [ \"${AI_PROVIDER:-ollama}\" = ollama ]; then ollama pull ${AI_MODEL:-qwen3:4b}; fi"]
+    depends_on: { ollama: { condition: service_healthy } }
+
+  # Única parte com a credencial do dono do banco. Roda e termina.
+  index:
+    <<: *app
+    command: ["node", "--import", "tsx", "server/src/index-docs.ts"]
+    environment: { <<: *env, OWNER_URL: "postgres://owner:owner-demo-only@db:5432/chatbot" }
+    depends_on: { db: { condition: service_healthy }, models: { condition: service_completed_successfully } }
+
+  api:
+    <<: *app
+    environment: { <<: *env, DATABASE_URL: "postgres://assistant:assistant-demo-only@db:5432/chatbot", PORT: "4750" }
+    ports: ["127.0.0.1:4750:4750"]
+    depends_on: { index: { condition: service_completed_successfully } }
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4750/health"], interval: 5s, retries: 20 }
+
+  # Serve dist-http/: gere antes com VITE_ADAPTER=http ./build-web.sh
+  web:
+    image: nginxinc/nginx-unprivileged:1.30-alpine
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    ports: ["127.0.0.1:4751:8080"]
+    volumes: ["./dist-http:/usr/share/nginx/html/demos/company-chatbot:ro"]
+    depends_on: { api: { condition: service_healthy } }
+
+volumes:
+  dbdata:
+  models:
